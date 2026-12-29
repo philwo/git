@@ -1992,11 +1992,13 @@ void SHA1DCUpdate(SHA1_CTX* ctx, const char* buf, size_t len)
 			}
 		}
 #ifdef SHA1DC_FAST_HAVE_TIER1
-		else if (sha1dc_fast_level == 1 && len >= 512)
+		if (len >= 512)
 		{
 			/*
 			 * AVX2 tier: 8-block groups, same structure as the
-			 * AVX-512 tier above. The fused kernel compresses the
+			 * AVX-512 tier above. Runs for level 1 and also handles
+			 * 512..1023-byte inputs and tails left by the 16-block
+			 * tier at level 2. The fused kernel compresses the
 			 * current group with SHA-NI while scanning the next
 			 * one with AVX2; flagged blocks are verified out of
 			 * band using the checkpointed chaining values.
