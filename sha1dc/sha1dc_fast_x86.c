@@ -33,10 +33,33 @@
 
 int sha1dc_fast_level;
 
-#define SHA1DC_TGT_SHANI __attribute__((target("sha,sse4.1")))
+/*
+ * Whether this CPU can interleave YMM/ZMM instructions with legacy non-VEX
+ * SHA-NI instructions inside one function without SSE/AVX transition
+ * assists. Enabled only on AuthenticAMD; Intel P-cores pay a microcode
+ * assist (assists.sse_avx_mix) on every transition while upper YMM/ZMM
+ * bits are dirty.
+ */
+static int sha1dc_fast_fuse;
+
+#define SHA1DC_TGT_SHANI __attribute__((target("sha,sse4.1,avx")))
 #define SHA1DC_TGT_AVX2 __attribute__((target("sha,sse4.1,avx2")))
 #define SHA1DC_TGT_AVX512 __attribute__((target("sha,sse4.1,avx512f,avx512bw")))
 #define SHA1DC_INLINE static inline __attribute__((always_inline))
+#define SHA1DC_NOINLINE __attribute__((noinline))
+
+/*
+ * Clear upper YMM/ZMM bits before entering legacy non-VEX SHA-NI code.
+ * Under LTO with -march=native, GCC may elide ABI vzeroupper across
+ * internal calls from AVX2/AVX-512 code (including auto-vectorized loops
+ * in callers), causing severe SSE/AVX transition penalties on Intel
+ * P-cores. Clobbering xmm0..15 prevents hoisting vector ops above the
+ * barrier and compiles cleanly on both GCC and Clang without -mavx.
+ */
+#define SHA1DC_VZEROUPPER() \
+	__asm__ __volatile__("vzeroupper" ::: \
+		"xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", \
+		"xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15")
 
 /*
  * One SHA-1 block step with SHA-NI. ABCD holds a,b,c,d (element order
@@ -291,11 +314,12 @@ void sha1ni_store_state(__m128i ABCD, __m128i E0, uint32_t ihv[5])
 }
 
 /* Compress a whole number of blocks with SHA-NI. */
-SHA1DC_TGT_SHANI
+SHA1DC_TGT_SHANI SHA1DC_NOINLINE
 void sha1dc_fast_compress(uint32_t ihv[5], const unsigned char *data, size_t len)
 {
 	__m128i ABCD, E0;
 
+	SHA1DC_VZEROUPPER();
 	sha1ni_load_state(ihv, &ABCD, &E0);
 	while (len >= 64) {
 		sha1ni_block1(&ABCD, &E0, data);
@@ -310,13 +334,14 @@ void sha1dc_fast_compress(uint32_t ihv[5], const unsigned char *data, size_t len
  * enters block i into ckpt[i] so flagged blocks can be verified out of
  * band.
  */
-SHA1DC_TGT_SHANI
+SHA1DC_TGT_SHANI SHA1DC_NOINLINE
 void sha1dc_fast_compress_ckpt(uint32_t ihv[5], const unsigned char *p,
 			       unsigned nblocks, uint32_t ckpt[][5])
 {
 	__m128i ABCD, E0;
 	unsigned i;
 
+	SHA1DC_VZEROUPPER();
 	sha1ni_load_state(ihv, &ABCD, &E0);
 	for (i = 0; i < nblocks; i++) {
 		sha1ni_store_state(ABCD, E0, ckpt[i]);
@@ -337,7 +362,7 @@ void sha1dc_fast_compress_ckpt(uint32_t ihv[5], const unsigned char *p,
  * SHA1_STORE_STATE in sha1.c: at step 58 the stored words are
  * {D,E,A,B,C} of the logical state, at step 65 they are {A,B,C,D,E}.
  */
-SHA1DC_TGT_SHANI
+SHA1DC_TGT_SHANI SHA1DC_NOINLINE
 void sha1dc_fast_states(const unsigned char *block, uint32_t W[80],
 			const uint32_t ihvin[5],
 			uint32_t state58[5], uint32_t state65[5])
@@ -345,6 +370,7 @@ void sha1dc_fast_states(const unsigned char *block, uint32_t W[80],
 	__m128i ABCD, E0;
 	uint32_t a, b, c, d, e, a52;
 
+	SHA1DC_VZEROUPPER();
 	sha1ni_load_state(ihvin, &ABCD, &E0);
 	sha1ni_block1_impl(&ABCD, &E0, block, 1, W, &a52);
 
@@ -462,7 +488,7 @@ uint32_t scan8_result(u32v8 dv, uint32_t dvout[8])
  * flagged blocks. ubc_check reads W[35..64] only, so the expansion stops
  * at W[64].
  */
-SHA1DC_TGT_AVX2
+SHA1DC_TGT_AVX2 SHA1DC_NOINLINE
 uint32_t sha1dc_fast_scan8(const unsigned char *p, uint32_t dvout[8])
 {
 	u32v8 W[65];
@@ -547,7 +573,7 @@ uint32_t scan16_result(u32v16 dv, uint32_t dvout[16])
 }
 
 /* Scan 16 consecutive blocks, one per AVX-512 lane. */
-SHA1DC_TGT_AVX512
+SHA1DC_TGT_AVX512 SHA1DC_NOINLINE
 uint32_t sha1dc_fast_scan16(const unsigned char *p, uint32_t dvout[16])
 {
 	__m512i r[16], b[16];
@@ -569,11 +595,14 @@ uint32_t sha1dc_fast_scan16(const unsigned char *p, uint32_t dvout[16])
  * idle; placing a slice of scan work between consecutive block steps
  * keeps both instruction streams inside the out-of-order window.
  * The chaining value entering block i is stored into ckpt[i].
+ * Only used on CPUs without an AVX-SSE transition penalty (AMD).
  */
-SHA1DC_TGT_AVX512
-uint32_t sha1dc_fast_fused16(uint32_t ihv[5], const unsigned char *cur,
-			     const unsigned char *next, uint32_t dvout[16],
-			     uint32_t ckpt[16][5])
+SHA1DC_TGT_AVX512 SHA1DC_NOINLINE
+static uint32_t sha1dc_fast_fused16_interleaved(uint32_t ihv[5],
+						const unsigned char *cur,
+						const unsigned char *next,
+						uint32_t dvout[16],
+						uint32_t ckpt[16][5])
 {
 	__m128i ABCD, E0;
 	__m512i r[16], b[16];
@@ -628,16 +657,35 @@ uint32_t sha1dc_fast_fused16(uint32_t ihv[5], const unsigned char *cur,
 }
 
 /*
+ * Compress 16 blocks of 'cur' and scan 16 blocks of 'next'. Uses the
+ * directly interleaved kernel on AMD and separates SHA-NI from AVX-512
+ * via vzeroupper on Intel (and unknown vendors) to avoid both SSE/AVX
+ * transition assists and repeated 512-bit ZMM transitions.
+ */
+uint32_t sha1dc_fast_fused16(uint32_t ihv[5], const unsigned char *cur,
+			     const unsigned char *next, uint32_t dvout[16],
+			     uint32_t ckpt[16][5])
+{
+	if (sha1dc_fast_fuse)
+		return sha1dc_fast_fused16_interleaved(ihv, cur, next, dvout, ckpt);
+	sha1dc_fast_compress_ckpt(ihv, cur, 16, ckpt);
+	return sha1dc_fast_scan16(next, dvout);
+}
+
+/*
  * AVX2 variant of the fused kernel: compress the 8 blocks of 'cur' with
  * SHA-NI while scanning the 8 blocks of 'next'. The scan has about the
  * same instruction count as the AVX-512 one (same statements at half
  * width for half as many blocks) but only half as many block steps to
  * hide behind, so several scan slices go into each gap.
+ * Only used on CPUs without an AVX-SSE transition penalty (AMD).
  */
-SHA1DC_TGT_AVX2
-uint32_t sha1dc_fast_fused8(uint32_t ihv[5], const unsigned char *cur,
-			    const unsigned char *next, uint32_t dvout[8],
-			    uint32_t ckpt[8][5])
+SHA1DC_TGT_AVX2 SHA1DC_NOINLINE
+static uint32_t sha1dc_fast_fused8_interleaved(uint32_t ihv[5],
+					       const unsigned char *cur,
+					       const unsigned char *next,
+					       uint32_t dvout[8],
+					       uint32_t ckpt[8][5])
 {
 	__m128i ABCD, E0;
 	u32v8 W[65];
@@ -679,6 +727,84 @@ uint32_t sha1dc_fast_fused8(uint32_t ihv[5], const unsigned char *cur,
 	return scan8_result(dv, dvout);
 }
 
+/*
+ * Split AVX2+SHA-NI kernel for Intel (and unknown x86-64 vendors). Each
+ * 2-block SHA-NI step runs inside noinline sha1dc_fast_compress_ckpt
+ * (which clears upper YMM state with vzeroupper on entry), avoiding
+ * SSE/AVX transition assists while letting each AVX2 scan slice overlap
+ * the tail of the preceding SHA-NI step in the out-of-order window.
+ */
+SHA1DC_TGT_AVX2 SHA1DC_NOINLINE
+static uint32_t sha1dc_fast_fused8_split(uint32_t ihv[5],
+					 const unsigned char *cur,
+					 const unsigned char *next,
+					 uint32_t dvout[8],
+					 uint32_t ckpt[8][5])
+{
+	u32v8 W[65];
+	u32v8 m[4], dv;
+	uint32_t flags;
+
+	/* Slice 0: first half load+transpose, then compress blocks 0..1. */
+	scan8_load_half(next, 0, W);
+	sha1dc_fast_compress_ckpt(ihv, cur + 0 * 64, 2, ckpt + 0);
+
+	/* Slice 1: second half load+transpose + expand 16..39, then blocks 2..3. */
+	scan8_load_half(next, 1, W);
+	scan8_expand(W, 16, 40);
+	sha1dc_fast_compress_ckpt(ihv, cur + 2 * 64, 2, ckpt + 2);
+
+	/* Slice 2: expand 40..64 + ubc parts 0..3, then blocks 4..5. */
+	scan8_expand(W, 40, 65);
+	m[0] = m[1] = m[2] = m[3] = ~(u32v8){0};
+	ubc_check_v8_part0(W, m);
+	ubc_check_v8_part1(W, m);
+	ubc_check_v8_part2(W, m);
+	ubc_check_v8_part3(W, m);
+	sha1dc_fast_compress_ckpt(ihv, cur + 4 * 64, 2, ckpt + 4);
+
+	/* Slice 3: ubc parts 4..7 (with early-out), then blocks 6..7. */
+	ubc_check_v8_part4(W, m);
+	ubc_check_v8_part5(W, m);
+	ubc_check_v8_part6(W, m);
+#if UBC_V8_EARLYOUT_AFTER_PART == 7
+	dv = m[0] & m[1] & m[2] & m[3];
+	if (!_mm256_testz_si256((__m256i)dv, (__m256i)dv)) {
+		m[0] = dv;
+		m[1] = m[2] = m[3] = ~(u32v8){0};
+		ubc_check_v8_part7(W, m);
+		dv = m[0] & m[1] & m[2] & m[3];
+	}
+#else
+	ubc_check_v8_part7(W, m);
+	dv = m[0] & m[1] & m[2] & m[3];
+#endif
+	flags = scan8_result(dv, dvout);
+	sha1dc_fast_compress_ckpt(ihv, cur + 6 * 64, 2, ckpt + 6);
+	return flags;
+}
+
+/* Compress 8 blocks of 'cur' and scan 8 blocks of 'next'. */
+uint32_t sha1dc_fast_fused8(uint32_t ihv[5], const unsigned char *cur,
+			    const unsigned char *next, uint32_t dvout[8],
+			    uint32_t ckpt[8][5])
+{
+	if (sha1dc_fast_fuse)
+		return sha1dc_fast_fused8_interleaved(ihv, cur, next, dvout, ckpt);
+	return sha1dc_fast_fused8_split(ihv, cur, next, dvout, ckpt);
+}
+
+/* Return non-zero if CPUID reports AuthenticAMD (no AVX-SSE mix penalty). */
+static int sha1dc_is_amd(void)
+{
+	unsigned int eax, ebx, ecx, edx;
+
+	if (!__get_cpuid(0, &eax, &ebx, &ecx, &edx))
+		return 0;
+	/* "Auth", "enti", "cAMD" in little-endian. */
+	return ebx == 0x68747541u && edx == 0x69746e65u && ecx == 0x444d4163u;
+}
+
 static int sha1dc_detect_fast_level(void)
 {
 	unsigned int eax, ebx, ecx, edx, ebx7, lo, hi;
@@ -707,6 +833,7 @@ static void sha1dc_fast_init(void)
 {
 	const char *s;
 
+	sha1dc_fast_fuse = sha1dc_is_amd();
 	if (getenv("SHA1DC_NO_FAST"))
 		return;
 	sha1dc_fast_level = sha1dc_detect_fast_level();
