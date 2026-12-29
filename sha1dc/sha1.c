@@ -170,11 +170,22 @@
       (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) && \
       (defined(__ARM_FEATURE_SHA2) || defined(__clang__) || __GNUC__ >= 8)
 #define SHA1DC_FAST_SHANI 1
+#define SHA1DC_FAST_STREAMING 1
 #endif
 
 #ifdef SHA1DC_FAST_SHANI
 extern int sha1dc_fast_level;
 void sha1dc_fast_compress(uint32_t ihv[5], const unsigned char *data, size_t len);
+void sha1dc_fast_states(const unsigned char *block, uint32_t W[80],
+			const uint32_t ihvin[5],
+			uint32_t state58[5], uint32_t state65[5]);
+#ifdef SHA1DC_FAST_STREAMING
+void sha1dc_fast_stream(SHA1_CTX *ctx, const unsigned char *first_block,
+			const unsigned char *data, size_t len,
+			void (*fallback_verify)(SHA1_CTX *, const uint32_t[5],
+						const uint32_t[5],
+						const unsigned char *, uint32_t));
+#else
 void sha1dc_fast_compress_ckpt(uint32_t ihv[5], const unsigned char *p,
 			       unsigned nblocks, uint32_t ckpt[][5]);
 uint32_t sha1dc_fast_scan16(const unsigned char *p, uint32_t dvout[16]);
@@ -187,9 +198,6 @@ uint32_t sha1dc_fast_fused8(uint32_t ihv[5], const unsigned char *cur,
 			    const unsigned char *next, uint32_t dvout[8],
 			    uint32_t ckpt[8][5]);
 #endif
-void sha1dc_fast_states(const unsigned char *block, uint32_t W[80],
-			const uint32_t ihvin[5],
-			uint32_t state58[5], uint32_t state65[5]);
 
 #if defined(__clang__)
 #define SHA1DC_NOVECTOR _Pragma("clang loop vectorize(disable)")
@@ -211,6 +219,7 @@ SHA1DC_NOVECTOR
 	for (t = 16; t < 80; ++t)
 		W[t] = sha1_mix(W, t);
 }
+#endif /* SHA1DC_FAST_STREAMING */
 #endif /* SHA1DC_FAST_SHANI */
 
 #define sha1_f1(b,c,d) ((d)^((b)&((c)^(d))))
@@ -1936,6 +1945,67 @@ void SHA1DCUpdate(SHA1_CTX* ctx, const char* buf, size_t len)
 	left = ctx->total & 63;
 	fill = 64 - left;
 
+#ifdef SHA1DC_FAST_STREAMING
+	if (sha1dc_fast_level && ctx->detect_coll && ctx->ubc_check && !ctx->safe_hash)
+	{
+		const unsigned char *first = NULL;
+		size_t n;
+
+		if (left && len >= fill)
+		{
+			ctx->total += fill;
+			memcpy(ctx->buffer + left, buf, fill);
+			first = ctx->buffer;
+			buf += fill;
+			len -= fill;
+			left = 0;
+		}
+		n = len & ~(size_t)63;
+		if (first || n)
+		{
+			sha1dc_fast_stream(ctx, first, (const unsigned char *)buf, n,
+					   sha1_verify_flagged);
+			ctx->total += n;
+			buf += n;
+			len -= n;
+		}
+		if (len > 0)
+		{
+			ctx->total += len;
+			memcpy(ctx->buffer + left, buf, len);
+		}
+		return;
+	}
+	if (sha1dc_fast_level && !ctx->detect_coll)
+	{
+		size_t n;
+
+		if (left && len >= fill)
+		{
+			ctx->total += fill;
+			memcpy(ctx->buffer + left, buf, fill);
+			sha1dc_fast_compress(ctx->ihv, ctx->buffer, 64);
+			buf += fill;
+			len -= fill;
+			left = 0;
+		}
+		n = len & ~(size_t)63;
+		if (n)
+		{
+			sha1dc_fast_compress(ctx->ihv, (const unsigned char *)buf, n);
+			ctx->total += n;
+			buf += n;
+			len -= n;
+		}
+		if (len > 0)
+		{
+			ctx->total += len;
+			memcpy(ctx->buffer + left, buf, len);
+		}
+		return;
+	}
+#endif /* SHA1DC_FAST_STREAMING */
+
 	if (left && len >= fill)
 	{
 		ctx->total += fill;
@@ -1945,7 +2015,7 @@ void SHA1DCUpdate(SHA1_CTX* ctx, const char* buf, size_t len)
 		len -= fill;
 		left = 0;
 	}
-#ifdef SHA1DC_FAST_SHANI
+#if defined(SHA1DC_FAST_SHANI) && !defined(SHA1DC_FAST_STREAMING)
 	if (sha1dc_fast_level && ctx->detect_coll && ctx->ubc_check && !ctx->safe_hash)
 	{
 		if (sha1dc_fast_level >= 2 && len >= 1024)
@@ -2114,7 +2184,14 @@ int SHA1DCFinal(unsigned char output[20], SHA1_CTX *ctx)
 	ctx->buffer[61] = (unsigned char)(total >> 16);
 	ctx->buffer[62] = (unsigned char)(total >> 8);
 	ctx->buffer[63] = (unsigned char)(total);
-	sha1_process(ctx, (uint32_t*)(ctx->buffer));
+#ifdef SHA1DC_FAST_STREAMING
+	if (sha1dc_fast_level && ctx->detect_coll && ctx->ubc_check && !ctx->safe_hash)
+		sha1dc_fast_stream(ctx, ctx->buffer, NULL, 0, sha1_verify_flagged);
+	else if (sha1dc_fast_level && !ctx->detect_coll)
+		sha1dc_fast_compress(ctx->ihv, ctx->buffer, 64);
+	else
+#endif
+		sha1_process(ctx, (uint32_t*)(ctx->buffer));
 	output[0] = (unsigned char)(ctx->ihv[0] >> 24);
 	output[1] = (unsigned char)(ctx->ihv[0] >> 16);
 	output[2] = (unsigned char)(ctx->ihv[0] >> 8);
